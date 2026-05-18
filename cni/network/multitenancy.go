@@ -45,8 +45,38 @@ type MultitenancyClient interface {
 		podName string,
 		podNamespace string,
 		ifName string) (IPAMAddResult, error)
+	// DeterminePodMode classifies the pod by inspecting the NCs CNS knows about for it.
+	// It returns PodModeSwiftV1Multitenant if any NC is SwiftV1 (no NICType / InfraNIC),
+	// PodModeSwiftV2 if all NCs are SwiftV2 (FrontendNIC/BackendNIC/Accelnet/...),
+	// or PodModeUnknown if CNS has no NCs for the pod (allowing the caller to fall back
+	// to the singletenant / RequestIPs path).
+	DeterminePodMode(
+		ctx context.Context,
+		nwCfg *cni.NetworkConfig,
+		podName string,
+		podNamespace string) PodMode
 	Init(cnsclient cnsclient, netioshim netioshim)
 }
+
+// PodMode describes which IPAM/network path a single pod must take during CNI ADD/DEL.
+// A node may host pods with different modes simultaneously (e.g. SF SwiftV1 multitenant
+// pods alongside SwiftV2 delegated-NIC pods), so the CNI must decide per pod rather than
+// from a node-level conflist flag alone.
+type PodMode int
+
+const (
+	// PodModeUnknown means CNS does not know about any NCs for this pod yet. Callers
+	// should fall back to the existing non-multitenancy path (CNSIPAMInvoker.RequestIPs).
+	PodModeUnknown PodMode = iota
+	// PodModeSwiftV1Multitenant means CNS has at least one SwiftV1 NC for this pod.
+	// The CNI must use Multitenancy.GetAllNetworkContainers, set EnableMultiTenancy on
+	// the resulting endpoint(s), and run SetupRoutingForMultitenancy.
+	PodModeSwiftV1Multitenant
+	// PodModeSwiftV2 means every NC CNS has for this pod is a SwiftV2 NC (NICType is
+	// FrontendNIC, BackendNIC, FrontendNIC_Accelnet, etc.). The CNI must use
+	// CNSIPAMInvoker.RequestIPs and must NOT set EnableMultiTenancy.
+	PodModeSwiftV2
+)
 
 type Multitenancy struct {
 	// cnsclient is used to communicate with CNS
@@ -187,21 +217,66 @@ func (m *Multitenancy) SetupRoutingForMultitenancy(
 	setupInfraVnetRoutingForMultitenancy(nwCfg, azIpamResult, epInfo)
 }
 
+// resolvePodNameForCNS returns the pod name as CNS expects it for the given config.
+// SwiftV1 multitenancy traditionally strips the trailing "-<hash>-<id>" tokens from
+// the pod name unless EnableExactMatchForPodName is set (e.g. Service Fabric pods).
+func (m *Multitenancy) resolvePodNameForCNS(nwCfg *cni.NetworkConfig, podName string) string {
+	if !nwCfg.EnableExactMatchForPodName {
+		return network.GetPodNameWithoutSuffix(podName)
+	}
+	return podName
+}
+
+// DeterminePodMode classifies the pod by inspecting the NCs CNS holds for it.
+// It performs a single GetNetworkContainer/GetAllNetworkContainers lookup using the same
+// orchestrator context the SwiftV1 multitenancy path would use.
+//
+// Mode rules:
+//   - PodModeUnknown    : CNS has no NCs for the pod (or the lookup fails). Caller falls
+//     back to the singletenant / RequestIPs path.
+//   - PodModeSwiftV2    : every NC CNS returned has a non-empty NICType other than InfraNIC
+//     (FrontendNIC, BackendNIC, FrontendNIC_Accelnet, ...). Caller uses CNSIPAMInvoker.
+//   - PodModeSwiftV1Multitenant : at least one NC is SwiftV1 (NICType empty or InfraNIC).
+//     Caller uses Multitenancy.GetAllNetworkContainers and runs SetupRoutingForMultitenancy.
+//
+// This is the heart of mixed-mode SwiftV1 + SwiftV2 support: the CNI conflist still has a
+// single multiTenancy: true flag (used to opt the node into the lookup at all), but the
+// actual ADD/DEL behavior is decided per-pod by what CNS knows.
+func (m *Multitenancy) DeterminePodMode(
+	ctx context.Context, nwCfg *cni.NetworkConfig, podName, podNamespace string,
+) PodMode {
+	resolvedName := m.resolvePodNameForCNS(nwCfg, podName)
+	ncResponses, _, err := m.getNetworkContainersInternal(ctx, podNamespace, resolvedName)
+	if err != nil {
+		logger.Info("DeterminePodMode: CNS lookup failed; treating as unknown",
+			zap.String("pod", podName),
+			zap.String("namespace", podNamespace),
+			zap.Error(err))
+		return PodModeUnknown
+	}
+	if len(ncResponses) == 0 {
+		return PodModeUnknown
+	}
+	for i := range ncResponses {
+		nicType := ncResponses[i].NetworkInterfaceInfo.NICType
+		// SwiftV1 NCs leave NetworkInterfaceInfo.NICType empty or set it to InfraNIC.
+		// As soon as we see one of those, the pod must take the SwiftV1 multitenancy
+		// path (per-NC routing/SNAT/VLAN setup, EnableMultiTenancy on the endpoint).
+		if nicType == "" || nicType == cns.InfraNIC {
+			return PodModeSwiftV1Multitenant
+		}
+	}
+	return PodModeSwiftV2
+}
+
 // get all network container configuration(s) for given orchestratorContext
 func (m *Multitenancy) GetAllNetworkContainers(
 	ctx context.Context, nwCfg *cni.NetworkConfig, podName, podNamespace, ifName string,
 ) (IPAMAddResult, error) {
-	var podNameWithoutSuffix string
+	resolvedName := m.resolvePodNameForCNS(nwCfg, podName)
+	logger.Info("Podname without suffix", zap.String("podName", resolvedName))
 
-	if !nwCfg.EnableExactMatchForPodName {
-		podNameWithoutSuffix = network.GetPodNameWithoutSuffix(podName)
-	} else {
-		podNameWithoutSuffix = podName
-	}
-
-	logger.Info("Podname without suffix", zap.String("podName", podNameWithoutSuffix))
-
-	ncResponses, hostSubnetPrefixes, err := m.getNetworkContainersInternal(ctx, podNamespace, podNameWithoutSuffix)
+	ncResponses, hostSubnetPrefixes, err := m.getNetworkContainersInternal(ctx, podNamespace, resolvedName)
 	if err != nil {
 		return IPAMAddResult{}, fmt.Errorf("%w", err)
 	}

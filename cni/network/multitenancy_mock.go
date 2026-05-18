@@ -47,6 +47,27 @@ func (m *MockMultitenancy) DetermineSnatFeatureOnHost(snatFile, nmAgentSupported
 	return true, true, nil
 }
 
+// DeterminePodMode mirrors the real implementation: it returns SwiftV2 if every mocked
+// CNS response carries a non-Infra NICType, SwiftV1 if any response is SwiftV1, and
+// Unknown if the mock has no responses or is configured to fail.
+func (m *MockMultitenancy) DeterminePodMode(
+	_ context.Context,
+	_ *cni.NetworkConfig,
+	_ string,
+	_ string,
+) PodMode {
+	if m.fail || len(m.cnsResponses) == 0 {
+		return PodModeUnknown
+	}
+	for _, resp := range m.cnsResponses {
+		nicType := resp.NetworkInterfaceInfo.NICType
+		if nicType == "" || nicType == cns.InfraNIC {
+			return PodModeSwiftV1Multitenant
+		}
+	}
+	return PodModeSwiftV2
+}
+
 func (m *MockMultitenancy) GetNetworkContainer(
 	ctx context.Context,
 	nwCfg *cni.NetworkConfig,

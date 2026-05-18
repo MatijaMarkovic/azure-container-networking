@@ -493,12 +493,39 @@ func (plugin *NetPlugin) Add(args *cniSkel.CmdArgs) error {
 	options := make(map[string]any)
 	ipamAddConfig := IPAMAddConfig{nwCfg: nwCfg, args: args, options: options}
 
+	// podMode is determined per-pod when the conflist opts the node into multitenancy.
+	// On a node that mixes SF/SwiftV1 multitenant pods with SwiftV2 delegated-NIC pods,
+	// the node-level nwCfg.MultiTenancy flag is necessary but not sufficient: the actual
+	// IPAM/network path must be chosen from what CNS knows about each pod.
+	//   - PodModeSwiftV1Multitenant => take the existing Multitenancy.GetAllNetworkContainers
+	//     path, then run SetupRoutingForMultitenancy and tag the endpoint as multitenant.
+	//   - PodModeSwiftV2            => fall through to the CNSIPAMInvoker.RequestIPs path
+	//     which yields PodIpInfo with FrontendNIC/BackendNIC NICTypes; HNS will then build
+	//     a hcn.Transparent network instead of L2Bridge.
+	//   - PodModeUnknown            => CNS has no NCs for this pod yet; default to the
+	//     legacy multitenancy path so existing SwiftV1-only deployments are unaffected
+	//     (DetermineSnatFeatureOnHost / GetAllNetworkContainers will report the real error).
+	// When nwCfg.MultiTenancy is false the node has not opted in, so we never call CNS
+	// here and behavior is bit-for-bit identical to before.
+	podMode := PodModeUnknown
 	if nwCfg.MultiTenancy {
+		plugin.multitenancyClient.Init(cnsClient, AzureNetIOShim{})
+		podMode = plugin.multitenancyClient.DeterminePodMode(context.TODO(), nwCfg, k8sPodName, k8sNamespace)
+		logger.Info("Determined pod mode from CNS",
+			zap.String("pod", k8sPodName),
+			zap.String("namespace", k8sNamespace),
+			zap.Int("podMode", int(podMode)))
+	}
+	// usingSwiftV1Multitenancy collapses "node opted in AND this pod is SwiftV1 multitenant
+	// (or CNS is unsure)" into a single boolean used by the rest of the function. PodModeUnknown
+	// preserves legacy behavior on multiTenancy:true conflists when CNS has no info yet.
+	usingSwiftV1Multitenancy := nwCfg.MultiTenancy && podMode != PodModeSwiftV2
+
+	if usingSwiftV1Multitenancy {
 		// triggered only in swift v1 multitenancy
 		// dual nic multitenancy -> two interface infos
 		// multitenancy (swift v1) -> one interface info
 		telemetryClient.Settings().Context = "AzureCNIMultitenancy"
-		plugin.multitenancyClient.Init(cnsClient, AzureNetIOShim{})
 
 		// Temporary if block to determining whether we disable SNAT on host (for multi-tenant scenario only)
 		if enableSnatForDNS, nwCfg.EnableSnatOnHost, err = plugin.multitenancyClient.DetermineSnatFeatureOnHost(
@@ -523,7 +550,8 @@ func (plugin *NetPlugin) Add(args *cniSkel.CmdArgs) error {
 			return plugin.Errorf("%s", errMsg)
 		}
 	} else {
-		// when nwcfg.multitenancy (use multitenancy flag for swift v1 only) is false
+		// Either the node is not multitenancy-enabled at all, or this pod was classified
+		// as SwiftV2 by DeterminePodMode. Both cases use the standard CNS RequestIPs flow.
 		if plugin.ipamInvoker == nil {
 			switch nwCfg.IPAM.Type {
 			case network.AzureCNS:
@@ -544,8 +572,9 @@ func (plugin *NetPlugin) Add(args *cniSkel.CmdArgs) error {
 	policies := cni.GetPoliciesFromNwCfg(nwCfg.AdditionalArgs)
 	defer func() { //nolint:gocritic
 		if err != nil {
-			// for swift v1 multi-tenancies scenario, CNI is not supposed to invoke CNS for cleaning Ips
-			if !nwCfg.MultiTenancy {
+			// for swift v1 multi-tenancies scenario, CNI is not supposed to invoke CNS for cleaning Ips.
+			// SwiftV2 pods on a multitenancy-enabled node still need IP cleanup via the CNS invoker.
+			if !usingSwiftV1Multitenancy {
 				for _, ifInfo := range ipamAddResult.interfaceInfo {
 					// This used to only be called for infraNIC, test if this breaks scenarios
 					// If it does then will have to search for infraNIC
@@ -568,23 +597,24 @@ func (plugin *NetPlugin) Add(args *cniSkel.CmdArgs) error {
 		networkID, _ := plugin.getNetworkID(args.Netns, &ifInfo, nwCfg)
 
 		createEpInfoOpt := createEpInfoOpt{
-			nwCfg:            nwCfg,
-			cnsNetworkConfig: ifInfo.NCResponse,
-			ipamAddResult:    ipamAddResult,
-			azIpamResult:     azIpamResult,
-			args:             args,
-			policies:         policies,
-			k8sPodName:       k8sPodName,
-			k8sNamespace:     k8sNamespace,
-			enableInfraVnet:  enableInfraVnet,
-			enableSnatForDNS: enableSnatForDNS,
-			natInfo:          natInfo,
-			networkID:        networkID,
-			ifInfo:           &ifInfo,
-			ipamAddConfig:    &ipamAddConfig,
-			ipv6Enabled:      ipamAddResult.ipv6Enabled,
-			infraSeen:        &infraSeen,
-			endpointIndex:    endpointIndex,
+			nwCfg:                    nwCfg,
+			cnsNetworkConfig:         ifInfo.NCResponse,
+			ipamAddResult:            ipamAddResult,
+			azIpamResult:             azIpamResult,
+			args:                     args,
+			policies:                 policies,
+			k8sPodName:               k8sPodName,
+			k8sNamespace:             k8sNamespace,
+			enableInfraVnet:          enableInfraVnet,
+			enableSnatForDNS:         enableSnatForDNS,
+			natInfo:                  natInfo,
+			networkID:                networkID,
+			ifInfo:                   &ifInfo,
+			ipamAddConfig:            &ipamAddConfig,
+			ipv6Enabled:              ipamAddResult.ipv6Enabled,
+			infraSeen:                &infraSeen,
+			endpointIndex:            endpointIndex,
+			usingSwiftV1Multitenancy: usingSwiftV1Multitenancy,
 		}
 
 		var epInfo *network.EndpointInfo
@@ -670,6 +700,13 @@ type createEpInfoOpt struct {
 
 	infraSeen     *bool // Only the first infra gets args.ifName, even if the second infra is on a different network
 	endpointIndex int
+
+	// usingSwiftV1Multitenancy is the per-pod decision computed in Add() from CNS's view
+	// of the pod. It is true when the pod must take the SwiftV1 multitenancy path (set
+	// EnableMultiTenancy on the endpoint, run SetupRoutingForMultitenancy). It is false
+	// for SwiftV2 pods on a multitenancy-enabled node, so they create transparent HNS
+	// networks instead of L2Bridge ones.
+	usingSwiftV1Multitenancy bool
 }
 
 func (plugin *NetPlugin) createEpInfo(opt *createEpInfoOpt) (*network.EndpointInfo, error) { // you can modify to pass in whatever else you need
@@ -740,9 +777,13 @@ func (plugin *NetPlugin) createEpInfo(opt *createEpInfoOpt) (*network.EndpointIn
 		Data:        make(map[string]interface{}),
 		EndpointDNS: epDNSInfo,
 		// endpoint policies are populated later
-		IPsToRouteViaHost:  opt.nwCfg.IPsToRouteViaHost,
-		EnableSnatOnHost:   opt.nwCfg.EnableSnatOnHost,
-		EnableMultiTenancy: opt.nwCfg.MultiTenancy,
+		IPsToRouteViaHost: opt.nwCfg.IPsToRouteViaHost,
+		EnableSnatOnHost:  opt.nwCfg.EnableSnatOnHost,
+		// EnableMultiTenancy is per-endpoint: only true when this pod was classified as a
+		// SwiftV1 multitenant pod by DeterminePodMode (or default-classified that way when
+		// CNS had no info but the node opted into multitenancy). DEL uses this same flag,
+		// so SwiftV2 endpoints on a mixed node take the standard CNS release path.
+		EnableMultiTenancy: opt.usingSwiftV1Multitenancy,
 		EnableInfraVnet:    opt.enableInfraVnet,
 		EnableSnatForDns:   opt.enableSnatForDNS,
 		PODName:            opt.k8sPodName,
@@ -807,8 +848,9 @@ func (plugin *NetPlugin) createEpInfo(opt *createEpInfoOpt) (*network.EndpointIn
 		endpointInfo.InfraVnetIP = opt.azIpamResult.IPs[0].Address
 	}
 
-	if opt.nwCfg.MultiTenancy {
-		// previously only infra nic was passed into this function but now all nics are passed in (possibly breaks swift v2)
+	if opt.usingSwiftV1Multitenancy {
+		// SwiftV1 multitenant routing/SNAT/VLAN setup must NOT run for SwiftV2 endpoints
+		// on a mixed node — they get transparent HNS networks plumbed by HNS itself.
 		plugin.multitenancyClient.SetupRoutingForMultitenancy(opt.nwCfg, opt.cnsNetworkConfig, opt.azIpamResult, &endpointInfo, opt.ifInfo)
 	}
 
@@ -1140,8 +1182,14 @@ func (plugin *NetPlugin) Delete(args *cniSkel.CmdArgs) error {
 			zap.String("endpointID", epInfo.EndpointID))
 		telemetryClient.SendEvent("Deleting endpoint: " + epInfo.EndpointID)
 
+		// Per-endpoint multitenancy decision: SwiftV1 multitenant endpoints have
+		// EnableMultiTenancy=true (set in createEpInfo from the per-pod podMode), so
+		// they skip IP release. SwiftV2 endpoints — even on a multitenancy-enabled
+		// node — have EnableMultiTenancy=false and NICType=FrontendNIC/BackendNIC/...
+		// so they also skip IP release here (statically allocated). Only true single-
+		// tenant InfraNIC endpoints fall through and release their IPs.
 		isInfraOrLegacyNIC := epInfo.NICType == cns.InfraNIC || epInfo.NICType == ""
-		if !nwCfg.MultiTenancy && isInfraOrLegacyNIC {
+		if !epInfo.EnableMultiTenancy && isInfraOrLegacyNIC {
 			// Call into IPAM plugin to release the endpoint's addresses.
 			for i := range epInfo.IPAddresses {
 				logger.Info("Release ip", zap.String("ip", epInfo.IPAddresses[i].IP.String()))

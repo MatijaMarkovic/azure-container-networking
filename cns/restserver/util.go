@@ -452,6 +452,15 @@ func (service *HTTPRestService) getAllNetworkContainerResponses(
 
 		if !skipNCVersionCheck {
 			for _, ncid := range ncs {
+				// SwiftV2 NCs are programmed via the SwiftV2 pubsub/NIC path and are not represented
+				// in NMAgent's NC version list. Querying NMAgent for them always reports "VFP
+				// programming pending", which would incorrectly fail CNI ADD for SwiftV2 pods that
+				// happen to share a node with SwiftV1 (multitenancy) pods. Skip the version check
+				// for SwiftV2 NCs.
+				if isSwiftV2NC(service.state.ContainerStatus[ncid].CreateNetworkContainerRequest) {
+					continue
+				}
+
 				waitingForUpdate := false
 				// If the goal state is available with CNS, check if the NC is pending VFP programming
 				waitingForUpdate, getNetworkContainerResponse.Response.ReturnCode, getNetworkContainerResponse.Response.Message = service.isNCWaitingForUpdate(service.state.ContainerStatus[ncid].CreateNetworkContainerRequest.Version, ncid, nmaNCs) //nolint:lll // bad code
@@ -538,8 +547,11 @@ func (service *HTTPRestService) getAllNetworkContainerResponses(
 			NetworkInterfaceInfo:       savedReq.NetworkInterfaceInfo,
 		}
 
-		// If the NC version check wasn't skipped, take into account the VFP programming status when returning the response
-		if !skipNCVersionCheck {
+		// If the NC version check wasn't skipped, take into account the VFP programming status when returning the response.
+		// SwiftV2 NCs are excluded: their NIC programming is delivered via the SwiftV2 pubsub path
+		// (not NMAgent), so the VfpUpdateComplete flag is not maintained for them and must not be
+		// used to fail the response.
+		if !skipNCVersionCheck && !isSwiftV2NC(savedReq) {
 			if !containerDetails.VfpUpdateComplete {
 				getNetworkContainerResponse.Response = cns.Response{
 					ReturnCode: types.NetworkContainerVfpProgramPending,
@@ -865,6 +877,16 @@ func lowerCaseNCGuid(ncid string) string {
 		return cns.SwiftPrefix + strings.ToLower(strings.TrimPrefix(ncid, cns.SwiftPrefix))
 	}
 	return strings.ToLower(ncid)
+}
+
+// isSwiftV2NC reports whether the given NC was programmed via the SwiftV2 path.
+// SwiftV2 NCs are identified by a non-empty NetworkInterfaceInfo.NICType that is not InfraNIC
+// (e.g. FrontendNIC, FrontendNIC_Accelnet, BackendNIC). For such NCs, NMAgent does not program
+// the NC version (NIC programming is delivered via the SwiftV2 pubsub path), so the
+// NMAgent NC-version-based VFP programming check must be skipped.
+func isSwiftV2NC(req cns.CreateNetworkContainerRequest) bool {
+	nicType := req.NetworkInterfaceInfo.NICType
+	return nicType != "" && nicType != cns.InfraNIC
 }
 
 // isNCWaitingForUpdate :- Determine whether NC version on NMA matches programmed version
